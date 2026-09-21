@@ -41,6 +41,49 @@ from src.search.region_resolver import (
 logger = logging.getLogger(__name__)
 
 
+# Phase 4 tag matching has two SQL shapes with very different cost curves
+# (measured on production 2026-09-21, pools of 1.0k / 4.0k / 6.2k homes):
+#   `features && $tags` — GIN-indexed, but Postgres rechecks the overlap row by
+#       row, comparing every photo tag with every searched tag, so the cost grows
+#       with the tag count AND with how many rows carry those tags. On the
+#       6.2k-home pool: 3-17 tags 148-389 ms, 35 tags 0.8 s, 106 tags 2.2 s,
+#       387 tags ("pool") 8.6 s. The same query also swings by a factor of ten
+#       between runs as Postgres switches between its cached plans.
+#   unnest + hash join — flattens each photo's tags once and joins them to the
+#       searched tags: the cost follows the POOL size only and is flat in the tag
+#       count and stable run to run (~95 ms for one city, ~490 ms for 6.2k homes).
+# Crossover sits at ~24 tags at every pool size, so short lists keep the index
+# shape and long ones take the predictable one. Both shapes return identical
+# property sets: verified on production over 24 phrases (1 to 451 tags) and three
+# room_context values, zero mismatches.
+_FEATURE_JOIN_MIN_TAGS = 24
+
+_MATCH_OVERLAP_SQL = """
+    SELECT DISTINCT property_id FROM room_instances
+    WHERE property_id = ANY($1)
+      AND features && $2::text[]
+"""
+_MATCH_OVERLAP_ROOM_SQL = """
+    SELECT DISTINCT property_id FROM room_instances
+    WHERE property_id = ANY($1)
+      AND features && $2::text[]
+      AND room_type = $3
+"""
+_MATCH_JOIN_SQL = """
+    SELECT DISTINCT ri.property_id FROM room_instances ri
+    JOIN LATERAL unnest(ri.features) t(tag) ON true
+    JOIN unnest($2::text[]) q(tag) ON q.tag = t.tag
+    WHERE ri.property_id = ANY($1)
+"""
+_MATCH_JOIN_ROOM_SQL = """
+    SELECT DISTINCT ri.property_id FROM room_instances ri
+    JOIN LATERAL unnest(ri.features) t(tag) ON true
+    JOIN unnest($2::text[]) q(tag) ON q.tag = t.tag
+    WHERE ri.property_id = ANY($1)
+      AND ri.room_type = $3
+"""
+
+
 async def _match_feature_set(
     conn,
     property_ids: list[int],
@@ -48,24 +91,19 @@ async def _match_feature_set(
     alternatives: list[str],
     room_context: str | None,
 ) -> set[int]:
-    """Match feature + alternatives against room_instances via GIN-indexed `features &&`."""
+    """Properties whose photo tags include any of `alternatives` (optionally within
+    one room type). Long tag lists take the join shape — see _FEATURE_JOIN_MIN_TAGS."""
     terms = alternatives if alternatives else [feature]
     if not terms:
         return set()
 
+    long_list = len(terms) >= _FEATURE_JOIN_MIN_TAGS
     if room_context:
-        rows = await conn.fetch("""
-            SELECT DISTINCT property_id FROM room_instances
-            WHERE property_id = ANY($1)
-              AND room_type = $2
-              AND features && $3::text[]
-        """, property_ids, room_context, terms)
+        sql = _MATCH_JOIN_ROOM_SQL if long_list else _MATCH_OVERLAP_ROOM_SQL
+        rows = await conn.fetch(sql, property_ids, terms, room_context)
     else:
-        rows = await conn.fetch("""
-            SELECT DISTINCT property_id FROM room_instances
-            WHERE property_id = ANY($1)
-              AND features && $2::text[]
-        """, property_ids, terms)
+        sql = _MATCH_JOIN_SQL if long_list else _MATCH_OVERLAP_SQL
+        rows = await conn.fetch(sql, property_ids, terms)
     return {row["property_id"] for row in rows}
 
 

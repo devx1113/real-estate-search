@@ -538,10 +538,46 @@ _PARSE_CACHE_TTL_SEC = 300
 _PARSE_CACHE_MAX = 500
 
 
+def _cache_key(query: str) -> str:
+    # Local date in the key: "open houses today" must not reuse yesterday's dates.
+    return f"{datetime.now(LISTING_TZ):%Y-%m-%d}|{query.strip().lower()}"
+
+
+def seed_parse_cache(query: str, parsed: ParsedQuery) -> None:
+    """Store an already-computed parse under `query` (no LLM call).
+
+    /search answers with `updated_query` — the typed text plus the search area it
+    detected — and the frontend sends that string straight back as its next
+    search. The text is new, so it costs a full LLM parse (2-4 s measured on
+    production) to reach the criteria this very request already holds. Seeding
+    also makes the echo deterministic: parsing the same intent twice can differ
+    ("updated" vs "updated home" -> 573 vs 45 homes).
+
+    A live entry is never overwritten, so a real parse always wins.
+    """
+    import time
+
+    query = (query or "").strip()
+    if not query or parsed is None:
+        return
+    key = _cache_key(query)
+    hit = _PARSE_CACHE.get(key)
+    if hit and time.monotonic() - hit[0] < _PARSE_CACHE_TTL_SEC:
+        return
+    entry = parsed.model_copy(deep=True)
+    # Make the entry look like a parse OF THIS TEXT: the pipeline overwrites
+    # reconstructed_queries with the alternatives it used (debug view only).
+    entry.original_query = query
+    entry.reconstructed_queries = []
+    if len(_PARSE_CACHE) >= _PARSE_CACHE_MAX:
+        _PARSE_CACHE.pop(min(_PARSE_CACHE, key=lambda k: _PARSE_CACHE[k][0]))
+    _PARSE_CACHE[key] = (time.monotonic(), entry)
+    logger.info("Parse cache seeded for the rewritten query")
+
+
 async def parse_query(query: str, max_retries: int = 2) -> ParsedQuery:
     import time
-    # Local date in the key: "open houses today" must not reuse yesterday's dates.
-    key = f"{datetime.now(LISTING_TZ):%Y-%m-%d}|{query.strip().lower()}"
+    key = _cache_key(query)
     hit = _PARSE_CACHE.get(key)
     if hit and time.monotonic() - hit[0] < _PARSE_CACHE_TTL_SEC:
         logger.info("Parse cache hit — skipping LLM call")

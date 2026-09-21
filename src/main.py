@@ -25,7 +25,7 @@ from src.models.search import CriterionType, ParsedQuery
 from src.img_analyzer.db_ingest import ensure_property_columns
 from src.search.orchestrator import _load_results as load_brief_properties, search
 from src.search.photo_search import detailed_photos
-from src.search.query_parser import QueryParseError
+from src.search.query_parser import QueryParseError, seed_parse_cache
 
 logging.basicConfig(
     level=settings.log_level.upper(),  # tolerate LOG_LEVEL=info in .env
@@ -978,6 +978,17 @@ async def search_properties(request: SearchRequest):
             _merge_query_filters(base_query, display_filters)
             if display_filters else base_query
         )
+        # The frontend echoes updated_query back as its next search (one user
+        # search = 3 API calls, the last one being that echo). Hand the parser the
+        # criteria this request already produced so the echo skips its LLM call.
+        # Only for the area-suffix / place-stripped form: when filter text was
+        # merged in, the echo must parse that text itself — the response `filters`
+        # are derived from the parse, and the frontend resends them.
+        if (
+            updated_query == base_query
+            and updated_query.strip().lower() != request.query.strip().lower()
+        ):
+            seed_parse_cache(updated_query, result["parsed_query"])
 
         return SearchResponse(
             query=request.query,
