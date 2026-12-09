@@ -11,7 +11,11 @@ from pydantic import ValidationError
 from src.data.database import get_pool
 from src.img_analyzer.mls_adapter import is_mls_record, transform_mls
 from src.img_analyzer.models import PropertyInput
-from src.img_analyzer.raw_db import get_status_counts, upsert_raw_property
+from src.img_analyzer.raw_db import (
+    get_receipt_stats,
+    get_status_counts,
+    upsert_raw_property,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -125,11 +129,16 @@ async def process_properties_upload(file: UploadFile = File(...)):
 
 @router.get("/process/status")
 async def process_status():
-    """Raw staging queue counts: pending vs done."""
+    """Raw staging queue counts: pending vs done, plus feed liveness (when the
+    last listing arrived via /process and how many arrived in the last 24 h)."""
     pool = await get_pool()
     async with pool.acquire() as conn:
         counts = await get_status_counts(conn)
+        last_received_at, received_last_24h = await get_receipt_stats(conn)
     return {
+        # ISO 8601 UTC, e.g. "2026-10-19T15:40:00.518077+00:00"; null on an empty table.
+        "last_received_at": last_received_at.isoformat() if last_received_at else None,
+        "received_last_24h": received_last_24h,
         "unprocessed": counts.get("unprocessed", 0),
         "image_only_processed": counts.get("image_only_processed", 0),
         "partial_image_only_processed": counts.get("partial_image_only_processed", 0),

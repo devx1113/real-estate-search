@@ -144,10 +144,14 @@ CREATE TABLE raw_properties (
     -- poison row cannot be retried forever (2026-08 disk-full incident).
     ingest_attempts INTEGER NOT NULL DEFAULT 0,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- Last time this listing arrived via POST /process (feed liveness, shown by
+    -- GET /process/status). Unlike updated_at, the worker never touches it.
+    received_at  TIMESTAMPTZ DEFAULT NOW()
 );
 CREATE INDEX idx_raw_properties_status ON raw_properties(status);
 CREATE INDEX idx_raw_properties_updated_at ON raw_properties(updated_at);  -- incremental catalog prune
+CREATE INDEX idx_raw_properties_received_at ON raw_properties(received_at);  -- GET /process/status
 -- The catalog carries FOR_SALE and PENDING listings; the prune/claim paths filter on this expression.
 CREATE INDEX idx_raw_properties_home_status ON raw_properties ((data->>'homeStatus'));
 

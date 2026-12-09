@@ -57,8 +57,8 @@ async def upsert_raw_property(
         # the loser of the insert race must not error out (payload would be dropped).
         result = await conn.execute(
             """
-            INSERT INTO raw_properties (id, data, status)
-            VALUES ($1, $2::jsonb, 'unprocessed')
+            INSERT INTO raw_properties (id, data, status, received_at)
+            VALUES ($1, $2::jsonb, 'unprocessed', NOW())
             ON CONFLICT (id) DO NOTHING
             """,
             item_id,
@@ -100,7 +100,8 @@ async def upsert_raw_property(
         UPDATE raw_properties
         SET data = $2::jsonb,
             status = $3,
-            updated_at = NOW()
+            updated_at = NOW(),
+            received_at = NOW()
         WHERE id = $1
         """,
         item_id,
@@ -160,6 +161,20 @@ async def mark_processed(conn, item_id: str, expected_updated_at: datetime) -> b
 async def get_status_counts(conn) -> dict[str, int]:
     rows = await conn.fetch("SELECT status, COUNT(*) AS n FROM raw_properties GROUP BY status")
     return {r["status"]: r["n"] for r in rows}
+
+
+async def get_receipt_stats(conn) -> tuple:
+    """Feed liveness for GET /process/status: (last time any listing arrived via
+    /process, number of listings received in the last 24 h). Uses received_at, not
+    updated_at, because the worker also bumps updated_at when it processes a row."""
+    row = await conn.fetchrow(
+        """
+        SELECT (SELECT max(received_at) FROM raw_properties) AS last_received_at,
+               (SELECT count(*) FROM raw_properties
+                 WHERE received_at >= NOW() - INTERVAL '24 hours') AS received_last_24h
+        """
+    )
+    return row["last_received_at"], row["received_last_24h"]
 
 
 # Client requirement (2026-09-10/11, MLS feed): the catalog carries listings that

@@ -433,6 +433,33 @@ async def _ensure_property_columns_locked(conn) -> None:
     await conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_raw_properties_updated_at ON raw_properties(updated_at)"
     )
+    # Feed liveness (2026-12-09): when each listing last arrived via POST /process,
+    # shown by GET /process/status. updated_at can't serve: the worker bumps it too.
+    # Added without a default so existing rows stay NULL for the one-time backfill
+    # (a NOW() default would stamp them all with the migration time); rows written
+    # before this column existed take updated_at, which trails receipt by minutes.
+    await conn.execute("ALTER TABLE raw_properties ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ")
+    n = await conn.fetchval(
+        """
+        WITH filled AS (
+            UPDATE raw_properties SET received_at = updated_at
+            WHERE received_at IS NULL
+            RETURNING 1
+        )
+        SELECT count(*) FROM filled
+        """
+    )
+    if n:
+        logger.info("raw_properties.received_at backfilled for %d row(s)", n)
+    has_default = await conn.fetchval(
+        "SELECT column_default IS NOT NULL FROM information_schema.columns "
+        "WHERE table_name = 'raw_properties' AND column_name = 'received_at'"
+    )
+    if not has_default:
+        await conn.execute("ALTER TABLE raw_properties ALTER COLUMN received_at SET DEFAULT NOW()")
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_raw_properties_received_at ON raw_properties(received_at)"
+    )
     await conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_properties_home_status ON properties(home_status)"
     )
