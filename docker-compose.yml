@@ -23,8 +23,13 @@ services:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    # Come back after a host reboot or a crash. Without it the DB stayed down while
+    # app and worker crash-looped (local stack, 2026-09-28).
+    restart: unless-stopped
+    # Host port on loopback only: the DB is never reachable from outside the machine
+    # (was an uncommitted edit on the VPS since 2026-08-08; committed 2026-12-10).
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./schema/postgresql.sql:/docker-entrypoint-initdb.d/01-schema.sql

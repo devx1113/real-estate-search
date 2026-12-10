@@ -480,6 +480,7 @@ One-off scripts mentioned in the old notes (`restage_parked.py`, `rebuild_photo_
   4. Run any backfill or cleanup the change needs.
   5. Verify live searches.
   - Deploys have been run from Claude sessions, with the user making the commits.
+  - In practice (2026-12-09): `git bundle create x.bundle <deployed>..main` → `scp` → on the VPS `git fetch x.bundle main` + `git merge --ff-only FETCH_HEAD`. The local compose edit survives when the commit doesn't touch `docker-compose.yml`. Then `docker compose build app worker` and `docker compose up -d --no-deps app worker`; `--no-deps` keeps `db` from being recreated with its newer image.
 - **Deploy history** (from the notes):
 
   | Date (2026) | Commit | What went live |
@@ -492,7 +493,8 @@ One-off scripts mentioned in the old notes (`restage_parked.py`, `rebuild_photo_
   | 09-16 | `d56bb7b` (+ `d516cfa`) | Open-house search, `property_open_houses` table |
   | 09-17 | `a3d316c` | Speed work: incremental prune, PG memory settings added to the VPS `.env` (backup `.env.bak_20260917`), DB restarted, about 30 s downtime |
   | 09-17 | `c53d771` | Negation fix; production cleanup removed 23 absence tags (backup `log/absence_tags_backup_20260917T142722Z.json`) |
-  | 09-21 | `a7f9ad7` | Parse-cache seeding and join-shaped tag matching. **Last deploy (the user confirmed and the VPS verified on 2026-12-08); equals the current `main` and `origin/main`** |
+  | 09-21 | `a7f9ad7` | Parse-cache seeding and join-shaped tag matching (the user confirmed and the VPS verified on 2026-12-08) |
+  | 12-09 | `45d6afc` | `GET /process/status` gains `last_received_at` / `received_last_24h`; `raw_properties.received_at` self-migrated (10,385 rows backfilled from `updated_at`). Pre-deploy backup `~/pre_deploy_20261209.dump` (377 MB) on the VPS. App and worker only (`--no-deps`), about 20 s API downtime. **Latest deploy** |
 
 - **Live state (2026-12-08):**
   - **Containers:**
@@ -546,21 +548,33 @@ One-off scripts mentioned in the old notes (`restage_parked.py`, `rebuild_photo_
   - Bots scan the API constantly (`/.env`, `/etc/passwd`, `/mcp`, …; thousands of 404s).
   - Because `/process` has no auth, anyone who finds it can inject listings and spend vision money.
   - Azure NSG rules can't be seen from the VM.
-- **Backups:**
-  - There are no cron jobs or timers for the database.
-  - Dumps in `~` date from 08-07, 08-12, 08-17 and 08-21; the newest copy on the dev machine is `vps_data/vps_full_20260905.dump`.
-  - **Nothing after 09-05 is backed up**, including the roughly 1,480 October listings and their paid vision results.
-- **Reboot trap:**
-  - `/var/run/reboot-required` is set, because kernel and libc updates are pending.
-  - `db` has restart policy **`no`**. After any reboot, including Azure host maintenance, the DB stays down while `app` and `worker` crash-loop. This is exactly the local failure of 09-28.
-  - Fix: add `restart: unless-stopped` to `db` before rebooting.
-- **Pending DB recreate:** the running `db` container uses image `8e175faf`, but the `realestatesearch-db:local` tag now points to `35a64e70`. The next `docker compose up` that includes `db` will recreate it, a short DB restart.
+- **Backups (since 2026-12-10):**
+  - **Nightly:** `~/backups/backup_db.sh`, run from azureuser's crontab at `0 8 * * *` (08:00 UTC = 03:00 Eastern). It:
+    - writes a `pg_dump -Fc` to `~/backups/real_estate_YYYYMMDD_HHMM.dump` (about 360 MB, about 80 s);
+    - checks the dump with `pg_restore -l` before keeping it;
+    - keeps the newest 7;
+    - skips the run if less than 3 GB is free;
+    - logs to `~/backups/backup.log`.
+  - Restore: `docker exec -i real-estate-search-db-1 sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' < FILE`.
+  - **Off-server copies are manual.** The newest one is `vps_data/vps_full_20261210.dump` on the dev machine; its sha256 matched the server copy.
+  - Older one-off dumps in `~`: 08-07, 08-12, 08-17, 08-21 and `pre_deploy_20261209.dump`.
+- **Reboot behaviour (fixed 2026-12-10):**
+  - `db` now has restart policy `unless-stopped`. It was set live with `docker update` and is also committed in `docker-compose.yml`.
+  - The pending kernel and libc updates were applied by a reboot at 07:41 UTC. The kernel went from 6.17.0-1021 to 7.0.0-1020-azure.
+  - All 3 containers came back by themselves. The API was healthy again 52 s after the reboot command, with 0 errors and identical search results.
+- **Pending DB recreate:** the running `db` container uses image `8e175faf`, but the `realestatesearch-db:local` tag now points to `35a64e70`.
+  - The next `docker compose up` that includes `db` will recreate it, a short DB restart. The committed compose changes (restart policy, port line) would also trigger a recreate.
+  - Deploys use `--no-deps app worker`, which avoids this.
+  - Image `8e175faf` is no longer in the image store; it was already gone on 2026-12-08. The container runs from its own snapshot, which survived the 2026-12-10 reboot. It cannot be recreated from `8e175faf`, only from `35a64e70`.
+  - Recreating is safe: `35a64e70` has the same PostgreSQL 16.4, PostGIS 3.4.3 and pgvector 0.8.6 as the installed extensions (checked 2026-12-10). Take a backup first anyway.
 - **Housekeeping:**
-  - About 5 GB of reclaimable Docker build cache.
-  - About 1.1 GB of old dumps in `~`.
-  - The untracked `.env.bak_20260917` in the repo.
+  - The Docker build cache was pruned on 2026-12-10, freeing 5.5 GB; the disk went from 59% to 42% used.
+  - About 1.5 GB of old dumps remain in `~`.
+  - The untracked `.env.bak_20260917` is still in the repo.
 - **Not in this repo:** the frontend and the MLS exporter.
-- **Caveat:** the VPS has an **uncommitted** `docker-compose.yml` edit binding the DB to `127.0.0.1:5433:5432`. Any deploy that touches compose needs `git stash` → merge → `git stash pop` → `docker compose up -d --build`. Afterwards check that `ss -ltn | grep 5433` shows 127.0.0.1. (Committing that binding would remove this trap.)
+- **Compose on the VPS:** the DB loopback binding `127.0.0.1:5433:5432` and `restart: unless-stopped` are committed now (local change of 2026-12-10, pending the user's commit). Until the VPS repo has that commit, it keeps its old uncommitted edit of the port line.
+  - For the deploy that brings the commit: `git stash` → `git merge --ff-only` → **`git stash drop`**. Don't use `stash pop`: the commit already contains the binding, and pop would conflict.
+  - Afterwards, `git status` should be clean and `ss -ltn | grep 5433` should show 127.0.0.1.
 - **Verification checklist:**
   - `SHOW shared_buffers`;
   - `/dev/shm` is 1G;
